@@ -394,7 +394,7 @@ export class Evaluator {
             }
 
             if (flags & $4.command) {
-              const customCommandId = msg.parent?.command?.command_id;
+              const customCommandId = msg.parent?.command?.row?.command_id;
 
               if (customCommandId == null) {
                 throw new Error("commandID is required for command scope");
