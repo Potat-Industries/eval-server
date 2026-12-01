@@ -23,6 +23,9 @@ export interface Config {
   fetchMaxResponseLength: number;
   maxFetchConcurrency: number;
 
+  /** Where `redirect()` posts the URL to shorten. */
+  redirectEndpoint: string;
+
   workersTimeOut: number;
 
   vmMemoryLimit: number;
@@ -38,6 +41,7 @@ const defaultConfig: Partial<Config> = {
   fetchTimeout: 15000,
   fetchMaxResponseLength: 10000,
   maxFetchConcurrency: 5,
+  redirectEndpoint: 'https://api.potat.app/redirect',
   queueSize: 20,
 
   workersTimeOut: 6e5,
@@ -47,6 +51,9 @@ const defaultConfig: Partial<Config> = {
 
   maxChildProcessCount: os.availableParallelism(),
 };
+
+/** Tells the Potat API that a request is the eval server's own, not a command's `fetch`. */
+const EVAL_USER_AGENT = 'PotatEval (eval-server; sandbox redirect) - https://github.com/RyanPotat/eval-server/';
 
 interface Waiter {
   code: string;
@@ -466,6 +473,23 @@ export class Evaluator {
 
           Object.freeze(global.fetch);
 
+          // the host answers { url } or { error } and never rejects: a promise that is already
+          // rejected when it is handed over takes the worker down
+          global.redirect = async (url) => {
+            const answer = await $10.apply(undefined, [url], {
+              arguments: { copy: true },
+              result: { promise: true, copy: true }
+            });
+
+            if (typeof answer?.url !== 'string') {
+              throw new Error(answer?.error ?? 'URL shortener did not return a URL.');
+            }
+
+            return answer.url;
+          };
+
+          Object.freeze(global.redirect);
+
           if ($8) {
             global.command = (name, ...args) => $8.apply(
               undefined,
@@ -494,6 +518,7 @@ export class Evaluator {
             new Reference(store.ex),                                        // $7
             new Reference(this.runCommand.bind(this)),                      // $8
             new Reference(store.delall),                                    // $9
+            new Reference(this.redirectImplement.bind(this)),               // $10
           ],
         );
 
@@ -581,6 +606,68 @@ export class Evaluator {
         body: `Request failed - ${(e as Error).constructor.name}: ${(e as Error).cause ?? (e as Error).message}`,
         status: 400,
       }).copyInto();
+    } finally {
+      this.concurrencyCounter--;
+    }
+  }
+
+  /**
+   * `redirect(url)` of the sandbox: shortens a URL with the Potat API. It runs out here and not
+   * on the sandbox's `fetch`, so the request names the eval server in its User-Agent.
+   *
+   * Answers the short URL or why there is none, and never rejects: the sandbox throws the error
+   * itself (a promise that is already rejected when the isolate gets it kills the worker).
+   */
+  private async redirectImplement(url: unknown): Promise<Copy<{ url: string } | { error: string }>> {
+    const failed = (error: string) => new ExternalCopy({ error }).copyInto();
+
+    if (typeof url !== 'string' || !url.trim()) {
+      return failed('redirect() needs a URL to shorten.');
+    }
+
+    this.concurrencyCounter++;
+
+    try {
+      if (this.concurrencyCounter > this.config.maxFetchConcurrency) {
+        return failed('Too many requests.');
+      }
+
+      const res = await fetch(this.config.redirectEndpoint, {
+        method: 'POST',
+        signal: this.timeout(),
+        headers: {
+          accept: 'application/json',
+          'Content-Type': 'application/json',
+          'User-Agent': EVAL_USER_AGENT,
+        },
+        body: JSON.stringify({ url: url.trim() }),
+      });
+
+      const body = await this.parseBlob(await res.blob()) as any;
+      const shortUrl = body?.data?.[0]?.url;
+
+      if (typeof shortUrl !== 'string' || !shortUrl) {
+        const reason = body?.errors?.[0]?.message;
+
+        return failed(
+          typeof reason === 'string' && reason
+            ? `URL shortener: ${reason}`
+            : 'URL shortener did not return a URL.',
+        );
+      }
+
+      return new ExternalCopy({ url: shortUrl }).copyInto();
+    } catch (e) {
+      // Promise aborted by timeout.
+      if ((e as Error).constructor.name === 'DOMException') {
+        Logger.warn(`Redirect request timed out: ${(e as Error).message}`);
+
+        return failed('URL shortener timed out.');
+      }
+
+      Logger.warn(`Redirect request failed: ${(e as Error).cause ?? (e as Error).message}`);
+
+      return failed('URL shortener could not be reached.');
     } finally {
       this.concurrencyCounter--;
     }
