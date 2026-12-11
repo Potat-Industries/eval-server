@@ -29,7 +29,9 @@ rules and checks.
    anything I might disagree with. Also ask how many review rounds I want: 5 by
    default, 0 to skip review. Don't build until I approve the outline.
 2. Build: one worktree per affected repo at `../.worktrees/<repo>/<branch>`, never in
-   a main checkout. Nothing is pushed or posted until Ship.
+   a main checkout. Every check the repo's CI runs must pass locally before review
+   and again before Ship; if one already fails on the base branch, tell me instead
+   of fixing it. Nothing is pushed or posted until Ship.
 3. Review (up to the number of rounds I chose): each round, a fresh subagent with no
    chat context gets only the worktree paths, base branches and outline, and reviews
    the full diff across all repos. Findings carry repo, file, line and severity.
@@ -42,4 +44,5 @@ rules and checks.
    Post deferred Medium+ items as inline comments,
    `[Automated] Severity: <level> - <description>`, then a final `[Automated]`
    comment with rounds, fixes and every deferred item. If Medium+ issues remain after
-   the last round, open the PRs as drafts.
+   the last round, open the PRs as drafts. Then wait for CI on each PR and fix any
+   failure your change caused.
