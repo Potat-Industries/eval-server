@@ -44,5 +44,7 @@ rules and checks.
    Post deferred Medium+ items as inline comments,
    `[Automated] Severity: <level> - <description>`, then a final `[Automated]`
    comment with rounds, fixes and every deferred item. If Medium+ issues remain after
-   the last round, open the PRs as drafts. Then wait for CI on each PR and fix any
-   failure your change caused.
+   the last round, open the PRs as drafts.
+5. Clean up: remove a feature's worktrees once its PRs are merged or closed. At Plan,
+   also remove any other worktree under `../.worktrees/` whose PR is merged or
+   closed, and leave any that holds uncommitted or unpushed work.
