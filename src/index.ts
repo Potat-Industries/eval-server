@@ -77,6 +77,8 @@ interface Waiter {
   code: string;
   msg: any;
   bridge: CommandBridge | undefined;
+  /** When the primary handed the run to the pool, its timeout counts from then. */
+  dispatchedAt: number;
   resolve: (value: any) => void;
   reject: (reason: any) => void;
 }
@@ -231,7 +233,7 @@ export class Evaluator {
     try {
       // commands only reach the bot with NATS set up, the sandbox says so otherwise
       const commands = this.config.nats ? parseBridge(bridge) : undefined;
-      const result = await this.pool.add(code, msg, commands);
+      const result = await this.pool.add(code, msg, commands, Date.now());
 
       return {
         statusCode: 200,
@@ -252,10 +254,10 @@ export class Evaluator {
     }
   }
 
-  private async add(code: string, msg: any, bridge?: CommandBridge): Promise<string> {
+  private async add(code: string, msg: any, bridge?: CommandBridge, dispatchedAt = Date.now()): Promise<string> {
     return new Promise((resolve, reject) => {
       this.queue.push({
-        code, msg, bridge, resolve, reject,
+        code, msg, bridge, dispatchedAt, resolve, reject,
       } as Waiter);
       this.process();
     });
@@ -275,9 +277,9 @@ export class Evaluator {
       }
 
       const {
-        code, msg, bridge, resolve, reject,
+        code, msg, bridge, dispatchedAt, resolve, reject,
       } = next as Waiter;
-      await this.eval(code, msg, bridge).then(resolve).catch(reject);
+      await this.eval(code, msg, bridge, dispatchedAt).then(resolve).catch(reject);
     }
 
     this.processing = false;
@@ -354,7 +356,12 @@ export class Evaluator {
     return new ExternalCopy(await answer()).copyInto();
   }
 
-  private async eval(code: string, msg?: Record<string, any>, bridge?: CommandBridge): Promise<string | null> {
+  private async eval(
+    code: string,
+    msg?: Record<string, any>,
+    bridge?: CommandBridge,
+    dispatchedAt = Date.now(),
+  ): Promise<string | null> {
     return new Promise(async (resolve, reject) => {
       const isolate = new Isolate({
         memoryLimit: 8,
@@ -393,8 +400,9 @@ export class Evaluator {
         `;
 
         const potatData: EvalPotatData = msg ? this.filterMessage(msg) : {} as EvalPotatData;
-        // a command call waits no longer than the run has left, short of the worker's timeout
-        const limiter = new CallLimiter(Date.now() + this.config.vmTimeout - 1500);
+        // a command call waits no longer than the run has left, short of the pool's timeout,
+        // which counts from when the run was handed over and not from when its turn came
+        const limiter = new CallLimiter(dispatchedAt + this.config.vmTimeout - 1500);
 
         await context.evalClosure(
           `
