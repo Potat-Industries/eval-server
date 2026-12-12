@@ -37,7 +37,7 @@ export class EvalServer extends EventEmitter {
       '/eval',
       this.authenticate.bind(this),
       async (req: Request, res: Response) => {
-        const response = await this.handleEvalRequest(req.body.code, req.body.msg);
+        const response = await this.handleEvalRequest(req.body.code, req.body.msg, req.body.bridge);
 
         return res.status(response.statusCode).send(response);
       },

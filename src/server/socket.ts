@@ -21,6 +21,8 @@ export interface EvalMessage {
   id?: number | string;
   code?: string;
   msg?: Record<string, any>;
+  /** Lets the code call the bot's commands, see bridge.ts. */
+  bridge?: unknown;
   error?: string;
 }
 
@@ -31,11 +33,6 @@ interface EvalWebSocket extends WebSocket {
 export class EvalSocket {
   private ws: WebSocketServer;
 
-  private awaiters: Map<string, { 
-    resolve: (_: EvalMessage) => void; 
-    timeout: NodeJS.Timeout;
-  }> = new Map();
-  
   private readonly authToken: string;
   private readonly handleEvalRequest: EvalRequestHandler;
 
@@ -87,23 +84,15 @@ export class EvalSocket {
         );
       }
 
-      const awaiter = this.awaiters.get(data.id);
-      if (awaiter) {
-        clearTimeout(awaiter.timeout);
-        this.awaiters.delete(data.id);
-        
-        return awaiter.resolve(data);
-      }
-
       if (!data?.code || typeof data.code !== 'string') {
         return this.send(
           client,
-          { error: 'Invalid or missing ID.' },
+          { error: 'Invalid or missing code.' },
           EventCode.MALFORMED_DATA,
         );
       }
 
-      const response = await this.handleEvalRequest(data.code, data.msg);
+      const response = await this.handleEvalRequest(data.code, data.msg, data.bridge);
       this.send(client, {
         ...response,
         id: data.id,
@@ -124,43 +113,6 @@ export class EvalSocket {
         EventCode.HEARTBEAT,
       );
     }, 30_000);
-  }
-
-  public runCommand(
-    commandName: string,
-    msg: Record<string, any>, 
-    args: string[],
-  ): Promise<EvalMessage> {
-    if (args.length && args.some(arg => typeof arg !== 'string')) {
-      throw new TypeError('Command arguments must be strings!');
-    }
-
-    msg.text = args.join(' ');
-
-    const id = crypto.randomUUID();
-
-    const data = {
-      code: commandName,
-      msg: msg,
-      id,
-    };
-
-    return new Promise((resolve, reject) => {
-      for (const client of this.ws.clients) {
-        this.send(
-          client as EvalWebSocket,
-          data,
-          EventCode.DISPATCH,
-        );
-      }
-
-      const timeout = setTimeout(() => {
-        this.awaiters.delete(id);
-        reject(new Error('Command timed out.'));
-      }, 10_000);
-
-      this.awaiters.set(id, { resolve, timeout });
-    });
   }
 
   private send(client: EvalWebSocket, data: any, op: EventCodes = EventCode.DISPATCH): void {

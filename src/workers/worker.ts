@@ -1,5 +1,6 @@
 import Logger from '../util/logger.js';
 import Cluster from 'node:cluster';
+import type { CommandRequestMessage, CommandResponseMessage } from '../bridge.js';
 
 interface PotatWorkerRequest<T extends (...args: any) => any> {
   type: 'PotatWorkerRequest';
@@ -14,26 +15,11 @@ interface PotatWorkerResponse<T extends (...args: any)=> any> {
   id: number;
 }
 
-interface PotatCommandRequest {
-  type: 'PotatCommandRequest';
-  commandName: string;
-  args: any[];
-  msg: Record<string, any>;
-  id: string;
-}
-
-export interface PotatCommandResponse {
-  type: 'PotatCommandResponse';
-  id: string;
-  result?: any;
-  error?: string;
-}
-
 type PotatWorkerMessage<T  extends (...args: any)=> any> = 
   | PotatWorkerRequest<T>
   | PotatWorkerResponse<T>
-  | PotatCommandRequest 
-  | PotatCommandResponse;
+  | CommandRequestMessage
+  | CommandResponseMessage;
 
 type PotatRequestHandlerCallback<T extends (...args: any) => any> = (error: Error | undefined, m?: ReturnType<T> | undefined) => void;
 
