@@ -1,3 +1,4 @@
+import type { CommandCall } from '../bridge.js';
 
 export interface EvalResponse {
   data: any[];
@@ -8,4 +9,4 @@ export interface EvalResponse {
   id?: number | string;
 }
 
-export type EvalRequestHandler = (code: string, msg: any, bridge?: unknown) => Promise<EvalResponse>;
+export type EvalRequestHandler = (code: string, msg: any, call?: CommandCall) => Promise<EvalResponse>;
