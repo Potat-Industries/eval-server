@@ -8,6 +8,7 @@ import { EvalSocket, EvalResponse, EvalServer } from './server/index.js';
 import { PotatWorkersPool } from './workers/index.js';
 import {
   BridgeClient,
+  CallLimiter,
   commandLine,
   parseBridge,
   WorkerBridge,
@@ -325,7 +326,12 @@ export class Evaluator {
    * `command()` of the sandbox. Answers the command's text or why there is none and never
    * rejects, the sandbox throws the error itself.
    */
-  private async commandImplement(bridge: CommandBridge | undefined, name: unknown, ...args: unknown[]): Promise<Copy<CommandAnswer>> {
+  private async commandImplement(
+    bridge: CommandBridge | undefined,
+    limiter: CallLimiter,
+    name: unknown,
+    ...args: unknown[]
+  ): Promise<Copy<CommandAnswer>> {
     const answer = async (): Promise<CommandAnswer> => {
       if (!this.config.nats || !this.commands) {
         return { error: 'This eval server can not call commands.' };
@@ -340,7 +346,9 @@ export class Evaluator {
         return line;
       }
 
-      return this.commands.call(bridge, line.text);
+      const commands = this.commands;
+
+      return limiter.run(() => commands.call(bridge, line.text));
     };
 
     return new ExternalCopy(await answer()).copyInto();
@@ -523,7 +531,7 @@ export class Evaluator {
             new Reference(this.fetchImplement.bind(this, potatData)),       // $5
             new Reference(store.len),                                       // $6
             new Reference(store.ex),                                        // $7
-            new Reference(this.commandImplement.bind(this, bridge)),        // $8
+            new Reference(this.commandImplement.bind(this, bridge, new CallLimiter())), // $8
             new Reference(store.delall),                                    // $9
             new Reference(this.redirectImplement.bind(this)),               // $10
           ],

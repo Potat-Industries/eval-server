@@ -1,4 +1,6 @@
-import { randomUUID } from 'node:crypto';
+import {
+  createHmac, randomBytes, randomUUID, timingSafeEqual,
+} from 'node:crypto';
 import { connect, JSONCodec, type ConnectionOptions, type NatsConnection } from 'nats';
 import Logger from './util/logger.js';
 
@@ -8,6 +10,10 @@ import Logger from './util/logger.js';
  * stands for the chatter's message there; the call names only the ticket and the command line,
  * and the bot reads who calls, and where, from its own copy of that message.
  *
+ * The bus is not trusted: the ticket's key comes with the code and never goes over NATS. A
+ * call is signed with it and a nonce used once, the answer signed back, and an answer that is
+ * not signed is only ever taken as an error.
+ *
  * A worker asks the primary over IPC, and the primary holds the one NATS connection.
  */
 
@@ -15,6 +21,8 @@ import Logger from './util/logger.js';
 export interface CommandBridge {
   subject: string;
   ticket: string;
+  /** Signs a call and its answer, hex. */
+  key: string;
 }
 
 /** What a call comes to inside the sandbox, which throws the error itself. */
@@ -31,6 +39,16 @@ export interface NatsConfig {
 /** The bot's own subjects for this, never another one on the bus. */
 const BRIDGE_SUBJECT = /^potatbotat\.eval-bridge\.[A-Za-z0-9-]{1,64}$/;
 const TICKET = /^[A-Za-z0-9-]{16,64}$/;
+const KEY = /^[0-9a-f]{64}$/;
+const SIGNATURE = /^[0-9a-f]{64}$/;
+
+const SIGNED = {
+  REQUEST: 'potat-eval-bridge.v1.request',
+  REPLY: 'potat-eval-bridge.v1.reply',
+} as const;
+
+/** Commands one run may call and how many at once, the bot holds a run to the same. */
+export const CALL_LIMITS = { calls: 10, concurrent: 3 } as const;
 
 /** Longest command line a call sends, the bot has its own limit too. */
 export const MAX_COMMAND_LENGTH = 2000;
@@ -41,7 +59,7 @@ export const parseBridge = (value: unknown): CommandBridge | undefined => {
     return undefined;
   }
 
-  const { subject, ticket } = value as Record<string, unknown>;
+  const { subject, ticket, key } = value as Record<string, unknown>;
   if (typeof subject !== 'string' || !BRIDGE_SUBJECT.test(subject)) {
     return undefined;
   }
@@ -50,7 +68,11 @@ export const parseBridge = (value: unknown): CommandBridge | undefined => {
     return undefined;
   }
 
-  return { subject, ticket };
+  if (typeof key !== 'string' || !KEY.test(key)) {
+    return undefined;
+  }
+
+  return { subject, ticket, key };
 };
 
 const word = (value: unknown): string | undefined => {
@@ -127,6 +149,48 @@ export const toAnswer = (reply: BridgeReply | undefined): CommandAnswer => {
   return { text: typeof reply.res.text === 'string' ? reply.res.text : '' };
 };
 
+const sign = (key: string, ...parts: string[]): string => (
+  createHmac('sha256', Buffer.from(key, 'hex')).update(parts.join('\n')).digest('hex')
+);
+
+/** A call as the bot checks it. */
+export const signedRequest = (bridge: CommandBridge, text: string, nonce = randomBytes(16).toString('base64url')) => ({
+  ticket: bridge.ticket,
+  nonce,
+  text,
+  signature: sign(bridge.key, SIGNED.REQUEST, bridge.ticket, nonce, text),
+});
+
+/**
+ * The bot's answer, taken as a command's text only when it is signed for this call. An
+ * unsigned one, a refusal before the bot knew the ticket, is only ever an error.
+ */
+export const readReply = (bridge: CommandBridge, nonce: string, reply: unknown): CommandAnswer => {
+  const { body, signature } = (reply ?? {}) as { body?: unknown; signature?: unknown };
+  if (typeof body !== 'string') {
+    return { error: 'The bot gave no answer.' };
+  }
+
+  let parsed: BridgeReply | undefined;
+  try {
+    parsed = JSON.parse(body) as BridgeReply;
+  } catch {
+    return { error: 'The bot gave no answer.' };
+  }
+
+  const expected = sign(bridge.key, SIGNED.REPLY, nonce, body);
+  const signed = typeof signature === 'string' &&
+    SIGNATURE.test(signature) &&
+    timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(signature, 'hex'));
+  if (signed) {
+    return toAnswer(parsed);
+  }
+
+  const error = typeof parsed?.error === 'string' && parsed.error ? parsed.error : undefined;
+
+  return { error: error ?? 'The bot\'s answer could not be verified.' };
+};
+
 const natsOptions = (config: NatsConfig): ConnectionOptions => {
   const options: ConnectionOptions = {
     servers: `${config.host || 'localhost'}:${config.port || 4222}`,
@@ -187,13 +251,14 @@ export class BridgeClient {
 
     try {
       const connection = await this.connect();
+      const request = signedRequest(bridge, text);
       const reply = await connection.request(
         bridge.subject,
-        this.codec.encode({ ticket: bridge.ticket, text }),
+        this.codec.encode(request),
         { timeout: this.timeout },
       );
 
-      return toAnswer(this.codec.decode(reply.data) as BridgeReply);
+      return readReply(bridge, request.nonce, this.codec.decode(reply.data));
     } catch (e) {
       const code = (e as { code?: string })?.code;
       if (code === '503') {
@@ -234,6 +299,33 @@ const sendToPrimary = (message: CommandRequestMessage): boolean => {
 
   return true;
 };
+
+/** One run's calls: no more than the bot takes, so the rest never leave the worker. */
+export class CallLimiter {
+  private calls = 0;
+  private running = 0;
+  private readonly waiting: (() => void)[] = [];
+
+  /** Runs `call` in a free slot, or answers why it may not run at all. */
+  public async run(call: () => Promise<CommandAnswer>): Promise<CommandAnswer> {
+    if (this.calls >= CALL_LIMITS.calls) {
+      return { error: `JavaScript can call at most ${CALL_LIMITS.calls} commands per run.` };
+    }
+
+    this.calls++;
+    while (this.running >= CALL_LIMITS.concurrent) {
+      await new Promise<void>((resolve) => this.waiting.push(resolve));
+    }
+
+    this.running++;
+    try {
+      return await call();
+    } finally {
+      this.running--;
+      this.waiting.shift()?.();
+    }
+  }
+}
 
 /** A worker's side: asks the primary, which holds the NATS connection. */
 export class WorkerBridge {
