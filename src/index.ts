@@ -156,7 +156,7 @@ export class Evaluator {
 
         const target = parseBridge(message.bridge);
         const answer: CommandAnswer = target && typeof message.text === 'string'
-          ? await bridge.call(target, message.text)
+          ? await bridge.call(target, message.text, typeof message.timeout === 'number' ? message.timeout : undefined)
           : { error: 'Malformed command request.' };
 
         if (worker.isConnected()) {
@@ -348,7 +348,7 @@ export class Evaluator {
 
       const commands = this.commands;
 
-      return limiter.run(() => commands.call(bridge, line.text));
+      return limiter.run((timeout) => commands.call(bridge, line.text, timeout));
     };
 
     return new ExternalCopy(await answer()).copyInto();
@@ -393,6 +393,8 @@ export class Evaluator {
         `;
 
         const potatData: EvalPotatData = msg ? this.filterMessage(msg) : {} as EvalPotatData;
+        // a command call waits no longer than the run has left, short of the worker's timeout
+        const limiter = new CallLimiter(Date.now() + this.config.vmTimeout - 1500);
 
         await context.evalClosure(
           `
@@ -531,7 +533,7 @@ export class Evaluator {
             new Reference(this.fetchImplement.bind(this, potatData)),       // $5
             new Reference(store.len),                                       // $6
             new Reference(store.ex),                                        // $7
-            new Reference(this.commandImplement.bind(this, bridge, new CallLimiter())), // $8
+            new Reference(this.commandImplement.bind(this, bridge, limiter)),  // $8
             new Reference(store.delall),                                    // $9
             new Reference(this.redirectImplement.bind(this)),               // $10
           ],

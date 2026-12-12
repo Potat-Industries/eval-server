@@ -244,7 +244,7 @@ export class BridgeClient {
   }
 
   /** Never rejects, the sandbox throws the error itself. */
-  public async call(bridge: CommandBridge, text: string): Promise<CommandAnswer> {
+  public async call(bridge: CommandBridge, text: string, timeout = this.timeout): Promise<CommandAnswer> {
     if (!this.config) {
       return { error: 'Commands can not be called from this eval server.' };
     }
@@ -255,7 +255,7 @@ export class BridgeClient {
       const reply = await connection.request(
         bridge.subject,
         this.codec.encode(request),
-        { timeout: this.timeout },
+        { timeout: Math.max(1, Math.min(timeout, this.timeout)) },
       );
 
       return readReply(bridge, request.nonce, this.codec.decode(reply.data));
@@ -281,6 +281,8 @@ export interface CommandRequestMessage {
   id: string;
   bridge: CommandBridge;
   text: string;
+  /** Milliseconds the call may wait, what its run has left. */
+  timeout: number;
 }
 
 export interface CommandResponseMessage {
@@ -300,14 +302,23 @@ const sendToPrimary = (message: CommandRequestMessage): boolean => {
   return true;
 };
 
-/** One run's calls: no more than the bot takes, so the rest never leave the worker. */
+/** Time a call needs at least, less than this left in its run and it is not sent. */
+const MIN_CALL_TIME = 1000;
+
+/**
+ * One run's calls: no more than the bot takes, so the rest never leave the worker, and none
+ * waiting past the run's own time, which would end the run as an eval server error.
+ */
 export class CallLimiter {
   private calls = 0;
   private running = 0;
   private readonly waiting: (() => void)[] = [];
 
-  /** Runs `call` in a free slot, or answers why it may not run at all. */
-  public async run(call: () => Promise<CommandAnswer>): Promise<CommandAnswer> {
+  /** @param deadline - when the run's time is up, in Date.now() milliseconds */
+  public constructor(private readonly deadline: number) {}
+
+  /** Runs `call` in a free slot with the time the run has left, or answers why it may not run. */
+  public async run(call: (timeout: number) => Promise<CommandAnswer>): Promise<CommandAnswer> {
     if (this.calls >= CALL_LIMITS.calls) {
       return { error: `JavaScript can call at most ${CALL_LIMITS.calls} commands per run.` };
     }
@@ -319,7 +330,12 @@ export class CallLimiter {
 
     this.running++;
     try {
-      return await call();
+      const left = this.deadline - Date.now();
+      if (left < MIN_CALL_TIME) {
+        return { error: 'Not enough time left in this run to call a command.' };
+      }
+
+      return await call(left);
     } finally {
       this.running--;
       this.waiting.shift()?.();
@@ -354,22 +370,23 @@ export class WorkerBridge {
   }
 
   /** Never rejects, the sandbox throws the error itself. */
-  public call(bridge: CommandBridge, text: string): Promise<CommandAnswer> {
+  public call(bridge: CommandBridge, text: string, timeout = this.timeout): Promise<CommandAnswer> {
     const id = randomUUID();
+    const wait = Math.min(timeout, this.timeout);
 
     return new Promise((resolve) => {
       // past the primary's own NATS timeout, so its answer normally comes first
       const timer = setTimeout(() => {
         this.pending.delete(id);
         resolve({ error: 'The command took too long to answer.' });
-      }, this.timeout + 1000);
+      }, wait + 1000);
 
       this.pending.set(id, { resolve, timer });
 
       let sent = false;
       try {
         sent = this.send({
-          type: 'PotatCommandRequest', id, bridge, text,
+          type: 'PotatCommandRequest', id, bridge, text, timeout: wait,
         });
       } catch {
         sent = false;
