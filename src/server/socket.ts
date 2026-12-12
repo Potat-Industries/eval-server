@@ -21,7 +21,7 @@ export interface EvalMessage {
   id?: number | string;
   code?: string;
   msg?: Record<string, any>;
-  /** Lets the code call the bot's commands, see bridge.ts. */
+  /** Checked by `parseBridge` in bridge.ts. */
   bridge?: unknown;
   error?: string;
 }

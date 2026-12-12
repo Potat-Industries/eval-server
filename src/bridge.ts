@@ -4,28 +4,15 @@ import {
 import { connect, JSONCodec, type ConnectionOptions, type NatsConnection } from 'nats';
 import Logger from './util/logger.js';
 
-/**
- * `command()` of the sandbox: runs one of PotatBotat's commands as the chatter whose code this
- * is. The bot sends a ticket with the code, the NATS subject of its process and an id that
- * stands for the chatter's message there; the call names only the ticket and the command line,
- * and the bot reads who calls, and where, from its own copy of that message.
- *
- * The bus is not trusted: the ticket's key comes with the code and never goes over NATS. A
- * call is signed with it and a nonce used once, the answer signed back, and an answer that is
- * not signed is only ever taken as an error.
- *
- * A worker asks the primary over IPC, and the primary holds the one NATS connection.
- */
+// NATS is untrusted: the key never crosses it, and an unsigned answer is only ever an error.
 
-/** What the bot sends next to the code, kept out of the sandbox. */
+/** Kept out of the sandbox. */
 export interface CommandBridge {
   subject: string;
   ticket: string;
-  /** Signs a call and its answer, hex. */
   key: string;
 }
 
-/** What a call comes to inside the sandbox, which throws the error itself. */
 export type CommandAnswer = { text: string } | { error: string };
 
 export interface NatsConfig {
@@ -36,7 +23,7 @@ export interface NatsConfig {
   pass?: string;
 }
 
-/** The bot's own subjects for this, never another one on the bus. */
+/** Only the bot's own subjects, never another one on the bus. */
 const BRIDGE_SUBJECT = /^potatbotat\.eval-bridge\.[A-Za-z0-9-]{1,64}$/;
 const TICKET = /^[A-Za-z0-9-]{16,64}$/;
 const KEY = /^[0-9a-f]{64}$/;
@@ -47,13 +34,11 @@ const SIGNED = {
   REPLY: 'potat-eval-bridge.v1.reply',
 } as const;
 
-/** Commands one run may call and how many at once, the bot holds a run to the same. */
+/** Matches the bot's own per-run limits. */
 export const CALL_LIMITS = { calls: 10, concurrent: 3 } as const;
 
-/** Longest command line a call sends, the bot has its own limit too. */
 export const MAX_COMMAND_LENGTH = 2000;
 
-/** The bridge of an eval request, undefined when there is none or it is not the bot's. */
 export const parseBridge = (value: unknown): CommandBridge | undefined => {
   if (!value || typeof value !== 'object') {
     return undefined;
@@ -87,11 +72,7 @@ const word = (value: unknown): string | undefined => {
   return undefined;
 };
 
-/**
- * The line a chatter would type for `command(name, ...args)`: `command('weather', 'New York')`
- * and `command('weather New York')` are the same call. Numbers and booleans are written out and
- * arrays spread, anything else is a mistake worth telling.
- */
+/** `command('weather', 'New York')` and `command('weather New York')` are the same call. */
 export const commandLine = (name: unknown, args: unknown[]): { text: string } | { error: string } => {
   if (typeof name !== 'string' || !name.trim()) {
     return { error: 'command() needs the name of a command, e.g. command(\'weather\', \'Berlin\').' };
@@ -121,14 +102,13 @@ export const commandLine = (name: unknown, args: unknown[]): { text: string } | 
   return { text };
 };
 
-/** The bot's answer, the shape of `POST /execute`'s. */
+/** Same shape as `POST /execute`'s answer. */
 interface BridgeReply {
   found?: boolean;
   res?: { text?: string | null; error?: string | null } | null;
   error?: string | null;
 }
 
-/** The bot's answer as text, or what went wrong. */
 export const toAnswer = (reply: BridgeReply | undefined): CommandAnswer => {
   if (!reply || typeof reply !== 'object') {
     return { error: 'The bot gave no answer.' };
@@ -153,7 +133,6 @@ const sign = (key: string, ...parts: string[]): string => (
   createHmac('sha256', Buffer.from(key, 'hex')).update(parts.join('\n')).digest('hex')
 );
 
-/** A call as the bot checks it. */
 export const signedRequest = (bridge: CommandBridge, text: string, nonce = randomBytes(16).toString('base64url')) => ({
   ticket: bridge.ticket,
   nonce,
@@ -161,10 +140,7 @@ export const signedRequest = (bridge: CommandBridge, text: string, nonce = rando
   signature: sign(bridge.key, SIGNED.REQUEST, bridge.ticket, nonce, text),
 });
 
-/**
- * The bot's answer, taken as a command's text only when it is signed for this call. An
- * unsigned one, a refusal before the bot knew the ticket, is only ever an error.
- */
+/** An unsigned answer is a refusal from before the bot knew the ticket, so only an error. */
 export const readReply = (bridge: CommandBridge, nonce: string, reply: unknown): CommandAnswer => {
   const { body, signature } = (reply ?? {}) as { body?: unknown; signature?: unknown };
   if (typeof body !== 'string') {
@@ -208,7 +184,7 @@ const natsOptions = (config: NatsConfig): ConnectionOptions => {
   return options;
 };
 
-/** The primary's side: asks the bot over NATS. */
+/** Primary only, it holds the one NATS connection. */
 export class BridgeClient {
   private connection: Promise<NatsConnection> | undefined;
 
@@ -281,7 +257,7 @@ export interface CommandRequestMessage {
   id: string;
   bridge: CommandBridge;
   text: string;
-  /** Milliseconds the call may wait, what its run has left. */
+  /** Milliseconds left in the run. */
   timeout: number;
 }
 
@@ -291,7 +267,7 @@ export interface CommandResponseMessage {
   answer: CommandAnswer;
 }
 
-/** Whether the message went out, `process.send` itself answers false for a busy channel too. */
+/** `process.send` also returns false for a busy channel, so its result is not used. */
 const sendToPrimary = (message: CommandRequestMessage): boolean => {
   if (!process.send || !process.connected) {
     return false;
@@ -302,22 +278,17 @@ const sendToPrimary = (message: CommandRequestMessage): boolean => {
   return true;
 };
 
-/** Time a call needs at least, less than this left in its run and it is not sent. */
 const MIN_CALL_TIME = 1000;
 
-/**
- * One run's calls: no more than the bot takes, so the rest never leave the worker, and none
- * waiting past the run's own time, which would end the run as an eval server error.
- */
+/** A call waiting past the run's time would end the run as an eval server error. */
 export class CallLimiter {
   private calls = 0;
   private running = 0;
   private readonly waiting: (() => void)[] = [];
 
-  /** @param deadline - when the run's time is up, in Date.now() milliseconds */
+  /** `deadline` is in Date.now() milliseconds. */
   public constructor(private readonly deadline: number) {}
 
-  /** Runs `call` in a free slot with the time the run has left, or answers why it may not run. */
   public async run(call: (timeout: number) => Promise<CommandAnswer>): Promise<CommandAnswer> {
     if (this.calls >= CALL_LIMITS.calls) {
       return { error: `JavaScript can call at most ${CALL_LIMITS.calls} commands per run.` };
@@ -343,7 +314,7 @@ export class CallLimiter {
   }
 }
 
-/** A worker's side: asks the primary, which holds the NATS connection. */
+/** Worker side, asks the primary over IPC. */
 export class WorkerBridge {
   private readonly pending = new Map<string, { resolve: (answer: CommandAnswer) => void; timer: NodeJS.Timeout }>();
 
@@ -352,7 +323,7 @@ export class WorkerBridge {
     private readonly send: (message: CommandRequestMessage) => boolean = sendToPrimary,
   ) {}
 
-  /** For the worker's `process.on('message')`, one listener for every call. */
+  /** One `process.on('message')` listener serves every call. */
   public receive(message: unknown): void {
     const response = message as Partial<CommandResponseMessage> | undefined;
     if (response?.type !== 'PotatCommandResponse' || typeof response.id !== 'string') {

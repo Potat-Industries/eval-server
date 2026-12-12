@@ -47,9 +47,8 @@ export interface Config {
   redisHost: string;
   redisPort: number;
 
-  /** The bus `command()` asks PotatBotat on, the sandbox has no `command()` without it. */
+  /** `command()` is off without it. */
   nats?: NatsConfig;
-  /** How long `command()` waits for the bot. */
   commandTimeout: number;
 }
 
@@ -77,7 +76,7 @@ interface Waiter {
   code: string;
   msg: any;
   bridge: CommandBridge | undefined;
-  /** When the primary handed the run to the pool, its timeout counts from then. */
+  /** The pool's timeout counts from here, not from when the run starts. */
   dispatchedAt: number;
   resolve: (value: any) => void;
   reject: (reason: any) => void;
@@ -133,7 +132,6 @@ export class Evaluator {
   
   private readonly pool: PotatWorkersPool<typeof this.add>;
   private readonly config: Config;
-  /** A worker's way to the primary's NATS connection, for `command()`. */
   private readonly commands: WorkerBridge | undefined;
   private readonly permissions = {
     command: 1 << 1,
@@ -231,7 +229,7 @@ export class Evaluator {
     }
 
     try {
-      // commands only reach the bot with NATS set up, the sandbox says so otherwise
+      // without NATS the sandbox answers that commands are off
       const commands = this.config.nats ? parseBridge(bridge) : undefined;
       const result = await this.pool.add(code, msg, commands, Date.now());
 
@@ -324,10 +322,7 @@ export class Evaluator {
     };
   }
 
-  /**
-   * `command()` of the sandbox. Answers the command's text or why there is none and never
-   * rejects, the sandbox throws the error itself.
-   */
+  /** Never rejects, the sandbox throws the error itself. */
   private async commandImplement(
     bridge: CommandBridge | undefined,
     limiter: CallLimiter,
@@ -400,8 +395,7 @@ export class Evaluator {
         `;
 
         const potatData: EvalPotatData = msg ? this.filterMessage(msg) : {} as EvalPotatData;
-        // a command call waits no longer than the run has left, short of the pool's timeout,
-        // which counts from when the run was handed over and not from when its turn came
+        // the pool's timeout counts from dispatch, not from when this run started
         const limiter = new CallLimiter(dispatchedAt + this.config.vmTimeout - 1500);
 
         await context.evalClosure(
@@ -509,8 +503,7 @@ export class Evaluator {
 
           Object.freeze(global.redirect);
 
-          // runs one of the bot's commands as the chatter and answers its text; the host
-          // answers { text } or { error } and never rejects, so the error is thrown here
+          // the host never rejects, so the error is thrown here
           global.command = async (name, ...args) => {
             const answer = await $8.apply(undefined, [name, ...args], {
               arguments: { copy: true },
