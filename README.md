@@ -11,17 +11,11 @@ const age = await command('accountage', 'forsen');
 
 When the command refuses or fails it throws an `Error` with the bot's message.
 
-It works when:
-
-- `nats` in `config.json` points at the bus the bot is on (`host`, `port`, and `token` or
-  `user` and `pass`), and
-- the eval request carries the `bridge` the bot sends with the code, `{ subject, ticket, key }`.
-
-The primary process asks the bot on `bridge.subject`, which must be a
-`potatbotat.eval-bridge.*` subject, with `{ ticket, nonce, text, signature }`: an HMAC-SHA256
-with `key`, which never goes over NATS. The bot signs its answer back, and an unsigned answer
-is only ever taken as an error. The bot reads who calls and where from its own copy of the
-chatter's message, never from the request.
+It works for code the bot sends over `/socket` with `commands: true`. The server sends each call
+back to that same client only, as `{ opcode: 4008, data: { id, run, text } }`, where `run` is the
+eval request's `id`. The bot answers with `{ id, found, res, error }`, the shape of
+`POST /execute`'s answer. The bot reads who calls and where from its own copy of the chatter's
+message, never from the call. Code sent over HTTP can not call commands.
 
 A run can call 10 commands, 3 at a time. `commandTimeout` (ms, 10000 by default) is how long a
 call waits.

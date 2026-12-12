@@ -7,15 +7,13 @@ import { Utils } from './util/sandbox-utils.js';
 import { EvalSocket, EvalResponse, EvalServer } from './server/index.js';
 import { PotatWorkersPool } from './workers/index.js';
 import {
-  BridgeClient,
   CallLimiter,
   commandLine,
-  parseBridge,
+  RunRoutes,
   WorkerBridge,
   type CommandAnswer,
-  type CommandBridge,
+  type CommandCall,
   type CommandRequestMessage,
-  type NatsConfig,
 } from './bridge.js';
 import Logger from './util/logger.js';
 import { store } from './store/store.js';
@@ -47,8 +45,6 @@ export interface Config {
   redisHost: string;
   redisPort: number;
 
-  /** `command()` is off without it. */
-  nats?: NatsConfig;
   commandTimeout: number;
 }
 
@@ -75,7 +71,8 @@ const EVAL_USER_AGENT = 'PotatEval (eval-server; sandbox redirect) - https://git
 interface Waiter {
   code: string;
   msg: any;
-  bridge: CommandBridge | undefined;
+  /** Set when the bot that sent the run answers its `command()` calls. */
+  run: string | undefined;
   /** The pool's timeout counts from here, not from when the run starts. */
   dispatchedAt: number;
   resolve: (value: any) => void;
@@ -133,6 +130,7 @@ export class Evaluator {
   private readonly pool: PotatWorkersPool<typeof this.add>;
   private readonly config: Config;
   private readonly commands: WorkerBridge | undefined;
+  private readonly routes = new RunRoutes();
   private readonly permissions = {
     command: 1 << 1,
     c: 1 << 1,
@@ -148,15 +146,17 @@ export class Evaluator {
     if (Cluster.isPrimary) {
       this.startServer();
 
-      const bridge = new BridgeClient(this.config.nats, this.config.commandTimeout);
       Cluster.on('message', async (worker, message: Partial<CommandRequestMessage>) => {
         if (message?.type !== 'PotatCommandRequest' || typeof message.id !== 'string') {
           return;
         }
 
-        const target = parseBridge(message.bridge);
-        const answer: CommandAnswer = target && typeof message.text === 'string'
-          ? await bridge.call(target, message.text, typeof message.timeout === 'number' ? message.timeout : undefined)
+        const timeout = Math.min(
+          typeof message.timeout === 'number' ? message.timeout : this.config.commandTimeout,
+          this.config.commandTimeout,
+        );
+        const answer: CommandAnswer = typeof message.run === 'string' && typeof message.text === 'string'
+          ? await this.routes.call(message.run, message.text, Math.max(1, timeout))
           : { error: 'Malformed command request.' };
 
         if (worker.isConnected()) {
@@ -186,7 +186,7 @@ export class Evaluator {
     new EvalSocket(server, this.config.auth, this.handleEvalRequests.bind(this));
   }
 
-  private async handleEvalRequests(code: string, msg: any, bridge?: unknown): Promise<EvalResponse> {
+  private async handleEvalRequests(code: string, msg: any, call?: CommandCall): Promise<EvalResponse> {
     const start = performance.now();
     const duration = () => parseFloat((performance.now() - start).toFixed(4));
 
@@ -228,10 +228,9 @@ export class Evaluator {
       };
     }
 
+    const run = call && this.routes.open(call);
     try {
-      // without NATS the sandbox answers that commands are off
-      const commands = this.config.nats ? parseBridge(bridge) : undefined;
-      const result = await this.pool.add(code, msg, commands, Date.now());
+      const result = await this.pool.add(code, msg, run, Date.now());
 
       return {
         statusCode: 200,
@@ -249,13 +248,17 @@ export class Evaluator {
         duration: duration(),
         errors: [{ message: message || 'Internal server error' }],
       };
+    } finally {
+      if (run) {
+        this.routes.close(run);
+      }
     }
   }
 
-  private async add(code: string, msg: any, bridge?: CommandBridge, dispatchedAt = Date.now()): Promise<string> {
+  private async add(code: string, msg: any, run?: string, dispatchedAt = Date.now()): Promise<string> {
     return new Promise((resolve, reject) => {
       this.queue.push({
-        code, msg, bridge, dispatchedAt, resolve, reject,
+        code, msg, run, dispatchedAt, resolve, reject,
       } as Waiter);
       this.process();
     });
@@ -275,9 +278,9 @@ export class Evaluator {
       }
 
       const {
-        code, msg, bridge, dispatchedAt, resolve, reject,
+        code, msg, run, dispatchedAt, resolve, reject,
       } = next as Waiter;
-      await this.eval(code, msg, bridge, dispatchedAt).then(resolve).catch(reject);
+      await this.eval(code, msg, run, dispatchedAt).then(resolve).catch(reject);
     }
 
     this.processing = false;
@@ -324,18 +327,18 @@ export class Evaluator {
 
   /** Never rejects, the sandbox throws the error itself. */
   private async commandImplement(
-    bridge: CommandBridge | undefined,
+    run: string | undefined,
     limiter: CallLimiter,
     name: unknown,
     ...args: unknown[]
   ): Promise<Copy<CommandAnswer>> {
     const answer = async (): Promise<CommandAnswer> => {
-      if (!this.config.nats || !this.commands) {
+      if (!this.commands) {
         return { error: 'This eval server can not call commands.' };
       }
 
-      if (!bridge) {
-        return { error: 'Commands can only be called from PotatBotat\'s js command.' };
+      if (!run) {
+        return { error: 'Commands can only be called from PotatBotat\'s js command while it is connected to the eval server.' };
       }
 
       const line = commandLine(name, args);
@@ -345,7 +348,7 @@ export class Evaluator {
 
       const commands = this.commands;
 
-      return limiter.run((timeout) => commands.call(bridge, line.text, timeout));
+      return limiter.run((timeout) => commands.call(run, line.text, timeout));
     };
 
     return new ExternalCopy(await answer()).copyInto();
@@ -354,7 +357,7 @@ export class Evaluator {
   private async eval(
     code: string,
     msg?: Record<string, any>,
-    bridge?: CommandBridge,
+    run?: string,
     dispatchedAt = Date.now(),
   ): Promise<string | null> {
     return new Promise(async (resolve, reject) => {
@@ -534,7 +537,7 @@ export class Evaluator {
             new Reference(this.fetchImplement.bind(this, potatData)),       // $5
             new Reference(store.len),                                       // $6
             new Reference(store.ex),                                        // $7
-            new Reference(this.commandImplement.bind(this, bridge, limiter)),  // $8
+            new Reference(this.commandImplement.bind(this, run, limiter)),  // $8
             new Reference(store.delall),                                    // $9
             new Reference(this.redirectImplement.bind(this)),               // $10
           ],

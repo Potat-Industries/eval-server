@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { EventEmitter } from 'node:events';
-import { timingSafeEqual } from 'node:crypto';
+import { sameToken } from './auth.js';
 import express, {
   Request,
   Response,
@@ -37,7 +37,7 @@ export class EvalServer extends EventEmitter {
       '/eval',
       this.authenticate.bind(this),
       async (req: Request, res: Response) => {
-        const response = await this.handleEvalRequest(req.body.code, req.body.msg, req.body.bridge);
+        const response = await this.handleEvalRequest(req.body.code, req.body.msg);
 
         return res.status(response.statusCode).send(response);
       },
@@ -45,10 +45,7 @@ export class EvalServer extends EventEmitter {
   }
 
   private authenticate(req: Request, res: Response, next: NextFunction): void {
-    const posessed = Buffer.alloc(5, this.authToken);
-    const provided = Buffer.alloc(5, req.headers.authorization?.replace('Bearer ', ''));
-
-    if (!timingSafeEqual(posessed, provided)) {
+    if (!sameToken(this.authToken, req.headers.authorization?.replace('Bearer ', ''))) {
       res.status(418).send({
         data: [],
         statusCode: 418,
