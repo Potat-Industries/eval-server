@@ -8,4 +8,4 @@ export interface EvalResponse {
   id?: number | string;
 }
 
-export type EvalRequestHandler = (code: string, msg: any) => Promise<EvalResponse>;
+export type EvalRequestHandler = (code: string, msg: any, bridge?: unknown) => Promise<EvalResponse>;

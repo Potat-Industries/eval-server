@@ -5,5 +5,10 @@
   "maxFetchConcurrency": 5,
 
   "redisHost": "localhost",
-  "redisPort": 6777
+  "redisPort": 6777,
+
+  "nats": {
+    "host": "localhost",
+    "port": 4222
+  }
 }
